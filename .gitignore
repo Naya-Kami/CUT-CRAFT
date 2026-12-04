@@ -1,0 +1,4 @@
+__pycache__/
+.venv/
+cutcraft_crash_native.log
+cutcraft_error.log
