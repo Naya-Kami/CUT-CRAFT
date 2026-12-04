@@ -33,6 +33,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QRectF,
+    QEvent,
     QIODevice,
     QSaveFile,
     QSignalBlocker,
@@ -1012,19 +1013,34 @@ def make_asset_card_icon(meta: Dict[str, str]) -> QIcon:
 
 
 def parse_srt_file(path: str) -> List[Tuple[float, float, str]]:
-    raw = Path(path).read_text(encoding="utf-8", errors="ignore")
-    out, ts_re = [], re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
-    for b in re.split(r"\r?\n\r?\n", raw.strip()):
-        lines = [ln.strip() for ln in b.splitlines() if ln.strip()]
-        for i, ln in enumerate(lines):
-            m = ts_re.search(ln)
-            if m:
-                h1, m1, s1, ms1, h2, m2, s2, ms2 = map(int, m.groups())
-                t0, t1 = h1 * 3600 + m1 * 60 + s1 + ms1 / 1000.0, h2 * 3600 + m2 * 60 + s2 + ms2 / 1000.0
-                text = "\n".join(lines[i + 1:]).strip()
-                if text and t1 > t0:
-                    out.append((round(t0, 2), round(max(0.3, t1 - t0), 2), text))
-                break
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raw = data.decode("utf-16")
+    else:
+        try:
+            raw = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raw = data.decode("cp932")
+    timing = re.compile(r"([0-9]+):([0-5]?[0-9]):([0-5]?[0-9])[,.]([0-9]{1,3})(?![0-9])")
+
+    def milliseconds(stamp: re.Match) -> int:
+        hour, minute, second, fraction = stamp.groups()
+        return ((int(hour) * 60 + int(minute)) * 60 + int(second)) * 1000 + int(fraction.ljust(3, "0"))
+
+    out = []
+    for block in re.split(r"\n[ \t]*\n", raw.replace("\r\n", "\n").replace("\r", "\n").strip()):
+        lines = block.splitlines()
+        index = 1 if lines and lines[0].strip().isdigit() else 0
+        if index >= len(lines) or "-->" not in lines[index]:
+            continue
+        left, right = lines[index].split("-->", 1)
+        start = timing.fullmatch(left.strip())
+        end = timing.match(right.strip())
+        text = "\n".join(lines[index + 1:]).strip()
+        if start and end and text:
+            start_ms, end_ms = milliseconds(start), milliseconds(end)
+            if end_ms > start_ms:
+                out.append((start_ms / 1000, (end_ms - start_ms) / 1000, text))
     return out
 
 
@@ -4052,7 +4068,19 @@ class ExportWorker(QThread):
             return None
         ca = ["-c:a", "libmp3lame", "-b:a", "192k"] if out_ext == "mp3" else (["-c:a", "libopus", "-b:a", "160k"] if out_ext == "opus" else ["-c:a", "aac", "-b:a", "192k"])
         out_a = os.path.join(tmp, f"final.{out_ext}")
-        fc = ";".join(fparts) + (f";{labels[0]}atrim=0:{total_dur:.3f}[aout]" if len(labels) == 1 else f";{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,atrim=0:{total_dur:.3f}[aout]")
+        master = []
+        if len(labels) > 1:
+            master.append(f"amix=inputs={len(labels)}:duration=longest:normalize=0")
+        master.append(f"atrim=duration={total_dur:.3f}")
+        eq = {
+            "voice_clear": "highpass=f=80,equalizer=f=2800:t=q:w=1:g=3",
+            "bass_boost": "bass=f=120:g=5",
+            "radio": "highpass=f=300,lowpass=f=3400",
+        }.get(self.project.audio_eq)
+        if eq:
+            master.append(eq)
+        fparts.append(f"{''.join(labels)}{','.join(master)}[aout]")
+        fc = ";".join(fparts)
         self._run_ffmpeg(ff, [*inputs, "-filter_complex", fc, "-map", "[aout]", *ca, out_a],
                          "音声ミックスの書き出しに失敗しました。")
         return out_a
@@ -4438,8 +4466,9 @@ class CutCraftProWindow(QMainWindow):
         self.audio = LiveAudioPreview(self)
         self.builtin_assets = scan_builtin_assets()
         self._asset_icons: Dict[str, QIcon] = {}
-        self.undo_stack: List[ProjectState] = []
-        self.redo_stack: List[ProjectState] = []
+        self.undo_stack: List[Tuple[ProjectState, Optional[str], Optional[str]]] = []
+        self.redo_stack: List[Tuple[ProjectState, Optional[str], Optional[str]]] = []
+        self._edit_group = None
 
         self.dark_mode = True
         self.accent_name = "Apple Blue"
@@ -4477,6 +4506,10 @@ class CutCraftProWindow(QMainWindow):
         self._bind_shortcuts()
         self._apply_template("youtube", confirm=False)
         self.undo_stack.clear()
+        self._sync_history_buttons()
+        QApplication.instance().focusChanged.connect(self._finish_property_edit)
+        for control in (self.preview_label, self.color_wheel, self.tone_curve):
+            control.installEventFilter(self)
         if AUTOSAVE_PATH.is_file():
             self.statusBar().showMessage("自動保存があります。メニューの「自動保存から復元」から開けます。", 8000)
 
@@ -4485,23 +4518,56 @@ class CutCraftProWindow(QMainWindow):
         self._id_counter += 1
         return v
 
+    def _history_snapshot(self):
+        return copy.deepcopy(self.project), self.selected_type, self.selected_id
+
+    def _sync_history_buttons(self) -> None:
+        self.btn_undo.setEnabled(bool(self.undo_stack))
+        self.btn_redo.setEnabled(bool(self.redo_stack))
+
+    def _finish_property_edit(self) -> None:
+        self._edit_group = None
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
+                            QEvent.Type.MouseButtonRelease, QEvent.Type.Wheel):
+            self._finish_property_edit()
+        return super().eventFilter(watched, event)
+
+    def _record_property_edit(self) -> None:
+        control = self.sender()
+        typing = isinstance(control, (QLineEdit, QTextEdit))
+        dragging = isinstance(control, QSlider) and control.isSliderDown()
+        canvas = isinstance(control, (PreviewLabel, ColorWheelWidget, ToneCurveWidget))
+        group = (control, self.selected_type, self.selected_id) if typing or dragging or canvas else None
+        if group is None or self._edit_group != group:
+            self._push_undo()
+            self._edit_group = group
+
     def _push_undo(self) -> None:
-        self.undo_stack.append(copy.deepcopy(self.project))
+        self._finish_property_edit()
+        self.undo_stack.append(self._history_snapshot())
         if len(self.undo_stack) > 50:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
+        self._sync_history_buttons()
+
+    def _restore_history(self, source, destination) -> None:
+        if not source:
+            return
+        self._finish_property_edit()
+        destination.append(self._history_snapshot())
+        self.project, self.selected_type, self.selected_id = source.pop()
+        self.current_time = min(self.current_time, self.project.total_duration())
+        self._skim_time = None
+        self._refresh_all()
+        self.audio.sync_playback(self.project, self.current_time, self.is_playing, self.muted_preview)
 
     def _undo(self) -> None:
-        if self.undo_stack:
-            self.redo_stack.append(copy.deepcopy(self.project))
-            self.project = self.undo_stack.pop()
-            self._refresh_all()
+        self._restore_history(self.undo_stack, self.redo_stack)
 
     def _redo(self) -> None:
-        if self.redo_stack:
-            self.undo_stack.append(copy.deepcopy(self.project))
-            self.project = self.redo_stack.pop()
-            self._refresh_all()
+        self._restore_history(self.redo_stack, self.undo_stack)
 
     def _project_json(self) -> bytes:
         return json.dumps(asdict(self.project), ensure_ascii=False, indent=2).encode("utf-8")
@@ -5159,14 +5225,20 @@ class CutCraftProWindow(QMainWindow):
         pl.setContentsMargins(12, 12, 12, 12)
         pl.setSpacing(10)
 
+        self.selection_heading = QLabel()
+        self.selection_heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.selection_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.selection_heading.setStyleSheet("font-size: 14px; font-weight: 650; padding: 3px 0;")
+        pl.addWidget(self.selection_heading)
         seg = QFrame()
+        self.clip_inspector_tabs = seg
         seg.setObjectName("SegmentedBar")
         sl = QHBoxLayout(seg)
         sl.setContentsMargins(3, 3, 3, 3)
         sl.setSpacing(2)
         self.ins_seg_group = QButtonGroup(self)
         self.ins_seg_group.setExclusive(True)
-        for idx, label in enumerate(("映像", "カラー", "字幕", "PiP")):
+        for idx, label in enumerate(("映像", "カラー")):
             b = QPushButton(label)
             b.setObjectName("SegBtn")
             b.setCheckable(True)
@@ -5198,9 +5270,9 @@ class CutCraftProWindow(QMainWindow):
         self.ins_clip_name.textEdited.connect(self._on_clip_prop_edited)
         f_tr.addRow("名前", self.ins_clip_name)
         b_qi = QPushButton("開始をここに")
-        b_qi.clicked.connect(self._trim_clip_start_to_playhead)
+        b_qi.clicked.connect(lambda: self._trim_inspector_clip(self._trim_clip_start_to_playhead))
         b_qo = QPushButton("終了をここに")
-        b_qo.clicked.connect(self._trim_clip_end_to_playhead)
+        b_qo.clicked.connect(lambda: self._trim_inspector_clip(self._trim_clip_end_to_playhead))
         f_tr.addRow("カット", self._pair(b_qi, b_qo))
         self.ins_trim_in = QDoubleSpinBox()
         self.ins_trim_in.setRange(0.0, 9999.0)
@@ -5435,12 +5507,16 @@ class CutCraftProWindow(QMainWindow):
         self.ins_txt_style.currentIndexChanged.connect(self._on_text_prop_edited)
         tf.addRow("デザイン枠", self.ins_txt_style)
         self.ins_txt_start = QDoubleSpinBox()
-        self.ins_txt_start.setRange(0.0, 9999.0)
+        self.ins_txt_start.setDecimals(3)
+        self.ins_txt_start.setRange(0.0, 359999.999)
         self.ins_txt_start.setSingleStep(0.1)
+        self.ins_txt_start.setKeyboardTracking(False)
         self.ins_txt_start.valueChanged.connect(self._on_text_prop_edited)
         self.ins_txt_dur = QDoubleSpinBox()
-        self.ins_txt_dur.setRange(0.2, 600.0)
+        self.ins_txt_dur.setDecimals(3)
+        self.ins_txt_dur.setRange(0.001, 359999.999)
         self.ins_txt_dur.setSingleStep(0.1)
+        self.ins_txt_dur.setKeyboardTracking(False)
         self.ins_txt_dur.valueChanged.connect(self._on_text_prop_edited)
         tf.addRow("開始 / 長さ", self._pair(self.ins_txt_start, self.ins_txt_dur))
         self.ins_txt_size = QSpinBox()
@@ -5541,6 +5617,43 @@ class CutCraftProWindow(QMainWindow):
         s4.setWidget(w4)
         self.ins_stack.addWidget(s4)
 
+        audio_page = QWidget()
+        audio_layout = QVBoxLayout(audio_page)
+        audio_layout.setContentsMargins(0, 0, 0, 0)
+        audio_card, audio_group = make_inset_group("タイミングと音量")
+        audio_form = QFormLayout()
+        self.sfx_start_spin = QDoubleSpinBox()
+        self.sfx_start_spin.setDecimals(3)
+        self.sfx_start_spin.setRange(0, 359999.999)
+        self.sfx_start_spin.setSingleStep(0.1)
+        self.sfx_start_spin.setSuffix(" 秒")
+        self.sfx_start_spin.setKeyboardTracking(False)
+        self.sfx_start_spin.valueChanged.connect(self._on_sfx_prop_edited)
+        audio_form.addRow("開始", self.sfx_start_spin)
+        self.sfx_duration_spin = QDoubleSpinBox()
+        self.sfx_duration_spin.setDecimals(3)
+        self.sfx_duration_spin.setRange(0.001, 359999.999)
+        self.sfx_duration_spin.setSingleStep(0.1)
+        self.sfx_duration_spin.setSuffix(" 秒")
+        self.sfx_duration_spin.setKeyboardTracking(False)
+        self.sfx_duration_spin.valueChanged.connect(self._on_sfx_prop_edited)
+        audio_form.addRow("長さ", self.sfx_duration_spin)
+        self.sfx_volume, sfx_volume_label = self._make_labeled_slider(0, 100, 85, "%", self._on_sfx_prop_edited)
+        audio_form.addRow("音量", self._wrap_slider(self.sfx_volume, sfx_volume_label))
+        audio_group.addLayout(audio_form)
+        go_to_start = QPushButton("開始位置へ移動")
+        go_to_start.clicked.connect(lambda: self._seek(self.sfx_start_spin.value()))
+        align = QPushButton("再生位置に配置")
+        align.clicked.connect(lambda: self.sfx_start_spin.setValue(self.current_time))
+        audio_group.addLayout(self._pair(go_to_start, align))
+        audio_layout.addWidget(audio_card)
+        audio_layout.addStretch()
+        self.ins_stack.addWidget(audio_page)
+
+        empty = QLabel("タイムラインの素材を選ぶと、ここで編集できます。")
+        empty.setWordWrap(True)
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ins_stack.addWidget(empty)
         return panel
 
     def _set_inspector_tab(self, idx: int) -> None:
@@ -5733,7 +5846,9 @@ class CutCraftProWindow(QMainWindow):
         lbl.setFixedWidth(40)
         lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lbl.setStyleSheet("font-family: Monospace; font-size: 11px; color: #8E8E93;")
-        s.valueChanged.connect(lambda v: (lbl.setText(f"{v}{suffix}"), slot()))
+        s.valueChanged.connect(lambda v: lbl.setText(f"{v}{suffix}"))
+        s.valueChanged.connect(slot)
+        s.sliderReleased.connect(self._finish_property_edit)
         return s, lbl
 
     def _wrap_slider(self, slider: QSlider, lbl: QLabel) -> QHBoxLayout:
@@ -5783,6 +5898,7 @@ class CutCraftProWindow(QMainWindow):
     # Templates, Track Toggles & Editing Operations
     # -------------------------------------------------------------------------
     def _on_track_toggled(self, track_key: str) -> None:
+        self._push_undo()
         cur = self.project.track_enabled.get(track_key, True)
         self.project.track_enabled[track_key] = not cur
         self.audio.sync_playback(self.project, self.current_time, self.is_playing, self.muted_preview)
@@ -5791,8 +5907,9 @@ class CutCraftProWindow(QMainWindow):
 
     def _on_wheel_changed(self, temp: int, tint: int) -> None:
         c = self._current_clip()
-        if not c:
+        if not c or (c.filters.temperature, c.filters.tint) == (temp, tint):
             return
+        self._record_property_edit()
         self._updating_ui = True
         self.sl_temp.setValue(temp)
         self.sl_tint.setValue(tint)
@@ -5969,6 +6086,7 @@ class CutCraftProWindow(QMainWindow):
 
     def _on_bgm_changed(self) -> None:
         if not self._updating_ui and self.project.bgm:
+            self._record_property_edit()
             self.project.bgm.volume = self.bgm_vol_sl.value() / 100.0
             self.project.bgm.offset = self.bgm_off_spin.value()
             self.project.bgm.fade_in = self.bgm_fi_spin.value()
@@ -5999,12 +6117,19 @@ class CutCraftProWindow(QMainWindow):
     def _import_srt(self) -> None:
         p, _ = QFileDialog.getOpenFileName(self, "SRT読込", str(Path.home()), "SubRip (*.srt)")
         if p:
-            entries = parse_srt_file(p)
+            try:
+                entries = parse_srt_file(p)
+            except (OSError, UnicodeError) as exc:
+                QMessageBox.warning(self, "字幕の読み込みエラー", str(exc))
+                return
             if entries:
                 self._push_undo()
                 for st, dur, txt in entries:
                     self.project.texts.append(TextOverlay(id=self._uid("txt"), text=txt, start=st, duration=dur))
                 self._refresh_all()
+                self._toast(f"字幕を {len(entries)} 件読み込みました")
+            else:
+                self._toast("読み込める字幕がありません")
 
     def _export_srt(self) -> None:
         if self.project.texts:
@@ -6059,6 +6184,13 @@ class CutCraftProWindow(QMainWindow):
             self.project.clips.insert(idx + 1, fr)
             self.selected_type, self.selected_id = "clip", fr.id
             self._refresh_all()
+
+    def _trim_inspector_clip(self, trim: Callable[[], None]) -> None:
+        active = self.project.find_clip_at(self.current_time)
+        if active and active[1] is self._current_clip():
+            trim()
+        else:
+            self._toast("選択中の映像クリップに再生位置を合わせてください")
 
     def _trim_clip_start_to_playhead(self) -> None:
         act = self.project.find_clip_at(self.current_time)
@@ -6205,6 +6337,7 @@ class CutCraftProWindow(QMainWindow):
         self._refresh_timeline()
 
     def _seek(self, t: float) -> None:
+        self._skim_time = None
         self.current_time = max(0.0, min(self.project.total_duration(), t))
         self.audio.sync_playback(self.project, self.current_time, self.is_playing, self.muted_preview)
         self._render_preview()
@@ -6218,6 +6351,8 @@ class CutCraftProWindow(QMainWindow):
         self._refresh_all()
 
     def _sync_project_format(self) -> None:
+        with QSignalBlocker(self.act_cinema):
+            self.act_cinema.setChecked(self.project.cinema_bars)
         with QSignalBlocker(self.aspect_combo):
             self.aspect_combo.setCurrentText(self.project.aspect_key)
         w, h = self.project.resolution
@@ -6258,8 +6393,7 @@ class CutCraftProWindow(QMainWindow):
         s = next((x for x in self.project.sfx_list if x.id == sid), None)
         if s:
             s.start = ns
-            self._refresh_lists()
-            self._refresh_timeline()
+            self._refresh_all()
 
     def _on_timeline_context_action(self, act: str) -> None:
         if act.startswith("label:"):
@@ -6334,37 +6468,34 @@ class CutCraftProWindow(QMainWindow):
             self._render_preview()
 
     def _on_preview_item_dragged(self, px: int, py: int) -> None:
-        t = self._current_text()
-        if t:
-            t.pos_x, t.pos_y = px, py
-            self._sync_inspector()
-            self._render_preview()
-            return
-        o = self._current_overlay()
-        if o:
-            o.pos_x, o.pos_y = px, py
+        item = self._current_text() or self._current_overlay()
+        if item and (item.pos_x, item.pos_y) != (px, py):
+            self._record_property_edit()
+            item.pos_x, item.pos_y = px, py
             self._sync_inspector()
             self._render_preview()
 
     def _on_preview_item_scaled(self, new_scale: int) -> None:
-        o = self._current_overlay()
-        if o:
-            o.scale = new_scale
+        overlay = self._current_overlay()
+        if overlay and overlay.scale != new_scale:
+            self._record_property_edit()
+            overlay.scale = new_scale
             self._sync_inspector()
             self._render_preview()
 
     def _on_preview_wheel_scale(self, delta: int) -> None:
-        t = self._current_text()
-        if t:
-            t.font_size = max(16, min(120, t.font_size + delta))
-            self._sync_inspector()
-            self._render_preview()
-            return
-        o = self._current_overlay()
-        if o:
-            o.scale = max(10, min(100, o.scale + delta))
-            self._sync_inspector()
-            self._render_preview()
+        text = self._current_text()
+        if text:
+            size = max(16, min(120, text.font_size + delta))
+            if size != text.font_size:
+                self._record_property_edit()
+                text.font_size = size
+                self._sync_inspector()
+                self._render_preview()
+        else:
+            overlay = self._current_overlay()
+            if overlay:
+                self._on_preview_item_scaled(max(10, min(100, overlay.scale + delta)))
 
     def _auto_detect_bgm_beats(self) -> None:
         if not self.project.bgm:
@@ -6467,6 +6598,7 @@ class CutCraftProWindow(QMainWindow):
         else:
             self._saved_project = payload
             self._autosaved_project = payload
+        self._finish_property_edit()
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.current_time = 0.0
@@ -6582,6 +6714,9 @@ class CutCraftProWindow(QMainWindow):
         self._toast(f"台本から {len(lines)}件のテロップを一括生成しました")
 
     def _toggle_cinema_bars(self, checked: bool) -> None:
+        if self.project.cinema_bars == checked:
+            return
+        self._push_undo()
         self.project.cinema_bars = checked
         self._render_preview()
         self._toast("2.39:1 シネマ黒帯 ON" if checked else "シネマ黒帯 OFF")
@@ -6734,7 +6869,11 @@ class CutCraftProWindow(QMainWindow):
             self.timeline_panel.setVisible(True)
             self.h_split.setSizes([0, 960, 440])
             self.v_split.setSizes([660, 220])
+            active = self.project.find_clip_at(self.current_time)
+            if self._current_clip() is None and active:
+                self.selected_type, self.selected_id = "clip", active[1].id
             self._set_inspector_tab(1)
+            self._refresh_all()
             self._toast("ワークスペース: カラーグレーディング特化")
         else:
             self.left_drawer.setVisible(False)
@@ -6861,6 +7000,9 @@ class CutCraftProWindow(QMainWindow):
         c = self._current_clip()
         if not c:
             return
+        if (c.filters.curve_shadows, c.filters.curve_midtones, c.filters.curve_highlights) == (sh, mid, hi):
+            return
+        self._record_property_edit()
         c.filters.curve_shadows, c.filters.curve_midtones, c.filters.curve_highlights = sh, mid, hi
         self._render_preview()
 
@@ -6948,20 +7090,51 @@ class CutCraftProWindow(QMainWindow):
             t = self.project.texts[row]
             self.selected_type, self.selected_id = "text", t.id
             self._set_inspector_tab(2)
-            self._seek(t.start + 0.1)
+            self._seek(t.start + min(0.1, t.duration / 2))
             self._sync_inspector()
+
+    def _current_sfx(self) -> Optional[SfxItem]:
+        return next((s for s in self.project.sfx_list if s.id == self.selected_id), None) if self.selected_type == "sfx" else None
+
+    def _on_sfx_prop_edited(self) -> None:
+        sfx = self._current_sfx()
+        if self._updating_ui or sfx is None:
+            return
+        if self.sender() is self.sfx_start_spin:
+            self._record_property_edit()
+            sfx.start = self.sfx_start_spin.value()
+        elif self.sender() is self.sfx_duration_spin:
+            duration = self.sfx_duration_spin.value()
+            if duration > sfx.duration:
+                limit = probe_media_duration(sfx.file_path) if Path(sfx.file_path).is_file() else sfx.duration
+                duration = min(duration, max(sfx.duration, round(limit, 3)))
+                with QSignalBlocker(self.sfx_duration_spin):
+                    self.sfx_duration_spin.setValue(duration)
+            if duration == sfx.duration:
+                return
+            self._record_property_edit()
+            sfx.duration = duration
+        else:
+            self._record_property_edit()
+            sfx.volume = self.sfx_volume.value() / 100
+        self._refresh_lists()
+        self._refresh_timeline()
+        self.audio.sync_playback(self.project, self.current_time, self.is_playing, self.muted_preview)
 
     def _on_sfx_list_selected(self, row: int) -> None:
         if not self._updating_ui and 0 <= row < len(self.project.sfx_list):
             s = self.project.sfx_list[row]
             self.selected_type, self.selected_id = "sfx", s.id
             self._seek(s.start)
-            self._refresh_timeline()
+            self._sync_inspector()
 
     def _on_timeline_selected(self, it: str, iid: str) -> None:
         self.selected_type, self.selected_id = it, iid
         if it in ("clip", "text", "overlay"):
             self._set_inspector_tab({"clip": 0, "text": 2, "overlay": 3}[it])
+        item = self._current_text() or self._current_overlay()
+        if item and not item.start <= self.current_time < item.start + item.duration:
+            self._seek(item.start + min(0.1, item.duration / 2))
         self._refresh_all()
 
     def _on_clip_prop_edited(self) -> None:
@@ -6969,9 +7142,18 @@ class CutCraftProWindow(QMainWindow):
             return
         c = self._current_clip()
         assert c is not None
+        self._record_property_edit()
         c.name = self.ins_clip_name.text()
-        c.trim_start = min(self.ins_trim_in.value(), max(0.0, c.trim_end - 0.1))
-        c.trim_end = max(self.ins_trim_out.value(), c.trim_start + 0.1)
+        self.selection_heading.setText(f"V1  映像  ·  {c.name}")
+        self.selection_heading.setToolTip(self.selection_heading.text())
+        if self.sender() is self.ins_trim_in:
+            c.trim_start = min(self.ins_trim_in.value(), max(0.0, c.trim_end - 0.1))
+            with QSignalBlocker(self.ins_trim_in):
+                self.ins_trim_in.setValue(c.trim_start)
+        elif self.sender() is self.ins_trim_out:
+            c.trim_end = min(c.source_duration, max(self.ins_trim_out.value(), c.trim_start + 0.1))
+            with QSignalBlocker(self.ins_trim_out):
+                self.ins_trim_out.setValue(c.trim_end)
         c.speed, c.reverse = self.ins_speed.value(), self.sw_reverse.isChecked()
         c.speed_ramp = SPEED_RAMP_PRESETS[self.ins_ramp_combo.currentIndex()][0]
         c.mosaic_enabled = self.sw_mosaic.isChecked()
@@ -7020,6 +7202,7 @@ class CutCraftProWindow(QMainWindow):
         if not self._updating_ui and self._current_clip():
             c = self._current_clip()
             assert c is not None
+            self._record_property_edit()
             c.filters = ClipFilters(
                 brightness=float(self.sl_bright.value()), contrast=self.sl_contrast.value() / 100.0,
                 saturation=self.sl_sat.value() / 100.0, temperature=float(self.sl_temp.value()),
@@ -7041,6 +7224,7 @@ class CutCraftProWindow(QMainWindow):
         if not self._updating_ui and self._current_text():
             t = self._current_text()
             assert t is not None
+            self._record_property_edit()
             t.text = self.ins_txt_edit.toPlainText()
             t.anim = TELOP_ANIMATIONS[self.ins_txt_anim.currentIndex()][0]
             t.title_style = TITLE_STYLES[self.ins_txt_style.currentIndex()][0]
@@ -7055,6 +7239,7 @@ class CutCraftProWindow(QMainWindow):
         if not self._updating_ui and self._current_overlay():
             o = self._current_overlay()
             assert o is not None
+            self._record_property_edit()
             o.start, o.duration = self.ins_ov_start.value(), self.ins_ov_dur.value()
             o.pos_x, o.pos_y, o.scale = self.ins_ov_x.value(), self.ins_ov_y.value(), self.ins_ov_scale.value()
             o.opacity, o.border_radius = self.ins_ov_op.value() / 100.0, self.ins_ov_rad.value()
@@ -7078,6 +7263,7 @@ class CutCraftProWindow(QMainWindow):
                 self._render_preview()
 
     def _refresh_all(self) -> None:
+        self._sync_history_buttons()
         self._sync_project_format()
         self._refresh_lists()
         self._sync_inspector()
@@ -7119,6 +7305,33 @@ class CutCraftProWindow(QMainWindow):
     def _sync_inspector(self) -> None:
         self._updating_ui = True
         c = self._current_clip()
+        t = self._current_text()
+        o = self._current_overlay()
+        sfx = self._current_sfx()
+        self.clip_inspector_tabs.setVisible(c is not None)
+        if c:
+            title = f"V1  映像  ·  {c.name}"
+            if self.ins_stack.currentIndex() not in (0, 1):
+                self._set_inspector_tab(0)
+        elif t:
+            title = "T1  字幕"
+            self._set_inspector_tab(2)
+        elif o:
+            title = f"V2  PiP  ·  {o.name}"
+            self._set_inspector_tab(3)
+        elif sfx:
+            title = f"A2  効果音  ·  {sfx.name}"
+            self._set_inspector_tab(4)
+            self.sfx_start_spin.setMaximum(max(359999.999, sfx.start))
+            self.sfx_start_spin.setValue(sfx.start)
+            self.sfx_duration_spin.setMaximum(max(359999.999, sfx.duration))
+            self.sfx_duration_spin.setValue(sfx.duration)
+            self.sfx_volume.setValue(round(sfx.volume * 100))
+        else:
+            title = "インスペクター"
+            self._set_inspector_tab(5)
+        self.selection_heading.setText(title)
+        self.selection_heading.setToolTip(title)
         if c:
             self.ins_clip_name.setText(c.name)
             self.ins_trim_in.setMaximum(max(0.0, c.source_duration - 0.1))
@@ -7167,14 +7380,15 @@ class CutCraftProWindow(QMainWindow):
             self.lbl_lut_name.setText(f"3D LUT: {Path(lp).name}" if lp else "3D LUT (.cube): 未適用")
             self.color_wheel.set_values(c.filters.temperature, c.filters.tint)
             self.tone_curve.set_values(c.filters.curve_shadows, c.filters.curve_midtones, c.filters.curve_highlights)
-        t = self._current_text()
-        o = self._current_overlay()
         self.preview_label.can_drag_item = (t is not None) or (o is not None)
         if t:
-            self.ins_txt_edit.setPlainText(t.text)
+            if self.ins_txt_edit.toPlainText() != t.text:
+                self.ins_txt_edit.setPlainText(t.text)
             self.ins_txt_anim.setCurrentIndex(next((i for i, (k, _) in enumerate(TELOP_ANIMATIONS) if k == t.anim), 0))
             self.ins_txt_style.setCurrentIndex(next((i for i, (k, _) in enumerate(TITLE_STYLES) if k == getattr(t, 'title_style', 'classic')), 0))
+            self.ins_txt_start.setMaximum(max(359999.999, t.start))
             self.ins_txt_start.setValue(t.start)
+            self.ins_txt_dur.setMaximum(max(359999.999, t.duration))
             self.ins_txt_dur.setValue(t.duration)
             self.ins_txt_size.setValue(t.font_size)
             self.ins_txt_x.setValue(t.pos_x)
