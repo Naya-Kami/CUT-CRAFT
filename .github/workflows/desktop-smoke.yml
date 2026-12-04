@@ -1,6 +1,9 @@
 name: Desktop smoke tests
 
 on:
+  push:
+    branches: [main, 'codex/**']
+    paths: ['cutcraft_desktop/**', '.github/workflows/desktop-smoke.yml']
   pull_request:
   workflow_dispatch:
 
